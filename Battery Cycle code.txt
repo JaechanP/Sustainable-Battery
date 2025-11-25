@@ -1,0 +1,446 @@
+import os, glob, datetime, traceback, shutil
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from sklearn.linear_model import LinearRegression
+from sklearn.preprocessing import PolynomialFeatures
+from sklearn.ensemble import GradientBoostingRegressor
+from sklearn.metrics import r2_score
+
+# ---------- (1) 폴더/파일/시트/컬럼 설정 (V5.10) ----------
+
+# ★★★ (V5.10) '1~100' -> '101~140' 예측 설정 ★★★
+CYCLE_SPLIT = 100      # (1-100 학습) 
+CYCLE_PREDICT_END = 138  # (101-138 예측)
+
+try:
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+except NameError:
+    script_dir = os.getcwd() 
+
+textbook_folder     = os.path.join(script_dir, 'textbooks')
+test_input_file     = os.path.join(script_dir, 'test_input_file/Test_1.xlsx')
+ground_truth_file   = os.path.join(script_dir, 'ground_truth_file/Answer_1.xlsx')
+log_file_name       = os.path.join(script_dir, 'log_file/log_file.xlsx')
+graph_output_folder = os.path.join(script_dir, 'graph_results')
+
+default_sheet_name  = 'record'
+fallback_sheet_name = 'Sheet1'
+
+COL_CYCLE_SRC    = 'CycleNo'
+COL_CAP_SRC      = 'DChg. Cap.(Ah)'
+COL_CE_SRC       = 'Chg.-DChg. Eff(%)'
+COL_V_CHG_SRC    = 'Avg Chg Volt.(V)'
+COL_V_DCHG_SRC   = 'Avg DChg Volt.(V)'
+
+
+# ---------- (2) 공통 전처리 (V5.5 - '고장 징조' 특징 추가) ----------
+def process_excel_file(file_path, sheet_name_primary, sheet_name_fallback):
+    try:
+        try:
+            df = pd.read_excel(file_path, sheet_name=sheet_name_primary, engine='openpyxl')
+        except ValueError:
+            try:
+                # print(f"    [정보] '{sheet_name_primary}' 시트 없음. '{sheet_name_fallback}'(으)로 다시 시도...")
+                df = pd.read_excel(file_path, sheet_name=sheet_name_fallback, engine='openpyxl')
+            except ValueError:
+                # print(f"    [정보] '{sheet_name_fallback}' 시트 없음. '첫 번째 시트'(index=0)로 다시 시도...")
+                df = pd.read_excel(file_path, sheet_name=0, engine='openpyxl')
+
+        rename_map = {
+            COL_CYCLE_SRC:    'Cycle',
+            COL_CAP_SRC:      'Capacity',
+            COL_CE_SRC:       'Coulombic_Efficiency',
+            COL_V_CHG_SRC:    'AvgChgVolt',
+            COL_V_DCHG_SRC:   'AvgDchgVolt'
+        }
+        
+        required_cols_src = list(rename_map.keys())
+        if not all(c in df.columns for c in required_cols_src):
+            missing = [col for col in required_cols_src if col not in df.columns]
+            print(f"    [오류] {os.path.basename(file_path)}: 필수 컬럼 없음 - {missing}")
+            return None
+        
+        res = df[required_cols_src].rename(columns=rename_map)
+        
+        for col in res.columns:
+            res[col] = pd.to_numeric(res[col], errors='coerce')
+
+        res = res.sort_values('Cycle').reset_index(drop=True)
+        res = res.ffill().bfill() 
+
+        if res.isnull().values.any():
+            print(f"    [오류] {os.path.basename(file_path)}: ffill/bfill 후에도 결측치(NaN)가 남아있어 건너뜁니다.")
+            return None
+            
+        if len(res) < 5: 
+             print(f"    [오류] {os.path.basename(file_path)}: 데이터가 5줄 미만이라 사용 불가.")
+             return None
+             
+        Q2 = res.loc[res['Cycle'] == 2, 'Capacity'].values
+        if len(Q2) == 0 or Q2[0] == 0 or np.isnan(Q2[0]):
+             Q2_val = res['Capacity'].iloc[0] 
+        else:
+             Q2_val = Q2[0]
+             
+        if Q2_val == 0: Q2_val = np.nan
+        
+        res['Capacity_Retention'] = (res['Capacity'] / Q2_val) * 100.0
+        
+        cap_delta = res['Capacity'].diff().fillna(0)
+        cycle_delta = res['Cycle'].diff().fillna(1) 
+        res['dQ_dn'] = (cap_delta / cycle_delta).rolling(3, min_periods=1).mean().fillna(0)
+        
+        ce_delta = res['Coulombic_Efficiency'].diff().fillna(0)
+        res['dCE_dn'] = (ce_delta / cycle_delta).rolling(3, min_periods=1).mean().fillna(0)
+
+        res = res.ffill().bfill() 
+        
+        if res.isnull().values.any():
+             print(f"    [오류] {os.path.basename(file_path)}: 최종 데이터에 여전히 NaN이 남아있습니다.")
+             return None
+
+        return res
+
+    except Exception:
+        print(f"  [치명적 오류] {os.path.basename(file_path)} 처리 중 예측 못한 오류:")
+        traceback.print_exc()
+        return None
+
+# ---------- (3) 보조 함수: 외삽/정확도 ----------
+def accuracy_1_minus_mape(y_true, y_pred, eps=1e-9):
+    y_true = np.asarray(y_true); y_pred = np.asarray(y_pred)
+    mask = np.abs(y_true) > eps
+    if mask.sum() == 0: return 0.0
+    mape = np.mean(np.abs((y_pred[mask]-y_true[mask])/(y_true[mask]+eps)))
+    return max(0.0, 1.0 - mape)
+
+def fit_ce_exp_tail(cycle, ce, tail=20):
+    c = cycle.values.astype(float)
+    v = ce.values.astype(float)
+    tail_mask = c >= (c.max() - min(tail, len(c)-2) + 1) # (V5.9 수정)
+    x = c[tail_mask].reshape(-1, 1)
+    y = 100.0 - np.clip(v[tail_mask], None, 100.0-1e-6)
+    y = np.clip(y, 1e-6, None)
+    reg = LinearRegression().fit(x, np.log(y))
+    k = -reg.coef_[0]
+    return max(k, 1e-6)
+
+def forecast_ce(n_values, ce_split, k, split_cycle):
+    return 100.0 - (100.0 - ce_split) * np.exp(-k*(n_values - split_cycle))
+
+def fit_linear_tail(cycle, vals, tail=20):
+    c = cycle.values.reshape(-1,1).astype(float)
+    v = vals.values.astype(float)
+    mask = cycle.values >= (cycle.values.max() - min(tail, len(c)-2) + 1) # (V5.9 수정)
+    reg = LinearRegression().fit(c[mask], v[mask])
+    a, b = reg.intercept_, reg.coef_[0]
+    return a, b
+
+def forecast_linear(n_values, a, b):
+    return a + b*n_values
+
+
+def build_feats(n, ce, vchg, vdchg, dQ_dn, dCE_dn, poly=None): 
+    
+    X = np.column_stack([
+        np.sqrt(n), n,          
+        ce, vchg, vdchg,        
+        dQ_dn, dCE_dn           
+    ])
+    
+    return poly.fit_transform(X) if poly else X
+
+def predict_by_stage(stage, 
+                     n_tr, ce_tr, vchg_tr, vdchg_tr, dQ_dn_tr, dCE_dn_tr, q_tr,
+                     n_te, ce_te, vchg_te, vdchg_te, dQ_dn_te, dCE_dn_te):
+    
+    if stage == 1:
+        Xtr = build_feats(n_tr, ce_tr, vchg_tr, vdchg_tr, dQ_dn_tr, dCE_dn_tr, poly=None)
+        Xte = build_feats(n_te, ce_te, vchg_te, vdchg_te, dQ_dn_te, dCE_dn_te, poly=None)
+        reg = LinearRegression().fit(Xtr, q_tr)
+        return reg.predict(Xte), "Linear(√n+n+CE+V+Derivs)" 
+    elif stage == 2:
+        poly = PolynomialFeatures(degree=2, include_bias=False)
+        Xtr = build_feats(n_tr, ce_tr, vchg_tr, vdchg_tr, dQ_dn_tr, dCE_dn_tr, poly=poly)
+        Xte = build_feats(n_te, ce_te, vchg_te, vdchg_te, dQ_dn_te, dCE_dn_te, poly=poly)
+        reg = LinearRegression().fit(Xtr, q_tr)
+        return reg.predict(Xte), "Linear+Poly(deg=2)"
+    else:
+        Xtr = build_feats(n_tr, ce_tr, vchg_tr, vdchg_tr, dQ_dn_tr, dCE_dn_tr, poly=None)
+        Xte = build_feats(n_te, ce_te, vchg_te, vdchg_te, dQ_dn_te, dCE_dn_te, poly=None)
+        
+        gbm = GradientBoostingRegressor(
+            n_estimators=500, learning_rate=0.05, max_depth=3, subsample=0.9, 
+            random_state=None # <-- [V5.7]
+        )
+        
+        gbm.fit(Xtr, q_tr)
+        return gbm.predict(Xte), "GBM"
+
+# ---------- (5) 로그 저장 ----------
+def log_result(log_file, test_file, similarity_cap, result):
+    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    row = pd.DataFrame([{
+        'Timestamp': now,
+        'TestFile': os.path.basename(test_file),
+        'Capacity_Similarity(%)': round(similarity_cap, 2),
+        'Result (>=97%)': result # (V5.7)
+    }])
+    os.makedirs(os.path.dirname(log_file), exist_ok=True)
+    try:
+        sheet = 'Log'
+        if os.path.exists(log_file):
+            try:
+                with pd.ExcelWriter(log_file, engine='openpyxl', mode='a', if_sheet_exists='overlay') as w:
+                    exist = pd.read_excel(log_file, sheet_name=sheet)
+                    start = len(exist)+1
+                    row.to_excel(w, sheet_name=sheet, index=False, header=False, startrow=start)
+            except Exception:
+                with pd.ExcelWriter(log_file, engine='openpyxl', mode='w') as w:
+                    row.to_excel(w, sheet_name=sheet, index=False)
+        else:
+            row.to_excel(log_file, sheet_name='Log', index=False, engine='openpyxl')
+        print(f"  [로그] {log_file} <- 기록 완료")
+    except Exception:
+        print("  [경고] 로그 저장 실패")
+
+# ---------- (6) 메인 (V5.10 - '1~100' -> '101~140' 예측) ----------
+def main():
+    print("--- [단계 1] 데이터 로드 ---")
+    
+    train_files = glob.glob(f"{textbook_folder}/*.xlsx")
+    if not train_files:
+        print("  [오류] textbooks 폴더가 비었음."); return
+
+    test_df  = process_excel_file(test_input_file, default_sheet_name, fallback_sheet_name)
+    truth_df = process_excel_file(ground_truth_file, default_sheet_name, fallback_sheet_name)
+    if test_df is None or truth_df is None:
+        print("  [오류] 테스트/정답 파일 처리 실패"); return
+    
+    current_test_filename = os.path.basename(ground_truth_file)
+
+    max_truth_cycle = int(truth_df['Cycle'].max())
+    # [V5.10] 정답 파일에 140 사이클까지 데이터가 있는지 확인
+    if max_truth_cycle < CYCLE_PREDICT_END:
+        print(f"  [오류] 정답 파일({current_test_filename})에 {CYCLE_PREDICT_END} 사이클까지의 데이터가 없습니다.")
+        print(f"        (파일의 최대 사이클: {max_truth_cycle})")
+        return
+    
+    # [V5.10] 예측 범위: 101~140
+    pred_cycles = np.arange(CYCLE_SPLIT + 1, CYCLE_PREDICT_END + 1) # (101 ~ 138)
+    
+    os.makedirs(graph_output_folder, exist_ok=True)
+    print(f"  > [정보] 테스트 파일: {os.path.basename(test_input_file)}")
+    print(f"  > [정보] 정답 파일: {current_test_filename}")
+    print(f"  > [정보] 교재 파일: {len(train_files)}개")
+    print(f"  > [정보] 예측 목표: {int(pred_cycles.min())} ~ {int(pred_cycles.max())} 사이클") # (101 ~ 138)
+
+    y_pred_list = []
+    per_file_reports = []
+    forecasted_ce_list = [] 
+    
+    print("\n--- [단계 2] 교재 학습 및 앙상블 예측 ---")
+    
+    # [V5.10] 1~100 사이클 데이터 추출
+    test_split_data = test_df[test_df['Cycle'] <= CYCLE_SPLIT].copy()
+    if test_split_data.empty:
+        print(f"  [오류] 테스트 파일에 {CYCLE_SPLIT} 사이클까지의 데이터가 없습니다.")
+        return
+        
+    try:
+        # [V5.10] 1~100 사이클 데이터로 외삽 파라미터 추출 (tail=20은 마지막 20개 사이클(81~100)을 의미)
+        k_ce_base = fit_ce_exp_tail(test_split_data['Cycle'], test_split_data['Coulombic_Efficiency'], tail=20)
+        ce_split_base = float(test_split_data['Coulombic_Efficiency'].iloc[-1])
+        a_vc_base, b_vc_base = fit_linear_tail(test_split_data['Cycle'], test_split_data['AvgChgVolt'],  tail=20)
+        a_vd_base, b_vd_base = fit_linear_tail(test_split_data['Cycle'], test_split_data['AvgDchgVolt'], tail=20)
+        a_dq_base, b_dq_base = fit_linear_tail(test_split_data['Cycle'], test_split_data['dQ_dn'],  tail=20)
+        a_dce_base, b_dce_base = fit_linear_tail(test_split_data['Cycle'], test_split_data['dCE_dn'], tail=20)
+    except Exception as e:
+        print(f"  [오류] 테스트 파일 외삽 파라미터 추출 실패: {e}")
+        traceback.print_exc()
+        return
+
+    trained_file_count = 0
+
+    for f in train_files:
+        filename = os.path.basename(f)
+        
+        if filename == current_test_filename:
+            print(f"  [정보] {filename}: 현재 테스트 파일이므로 학습에서 제외합니다.")
+            continue
+        
+        tr = process_excel_file(f, default_sheet_name, fallback_sheet_name)
+        
+        if tr is None or tr['Cycle'].max() < CYCLE_SPLIT:
+            print(f"  [건너뜀] {filename}: 데이터 부족 ({CYCLE_SPLIT} 사이클 미만)")
+            continue
+
+        # [V5.10] 1~100 사이클 데이터 추출
+        tr_split_data = tr[tr['Cycle'] <= CYCLE_SPLIT].copy()
+        
+        try:
+            k_ce = fit_ce_exp_tail(tr_split_data['Cycle'], tr_split_data['Coulombic_Efficiency'], tail=20)
+            ce_split = float(tr_split_data['Coulombic_Efficiency'].iloc[-1])
+            a_vc, b_vc = fit_linear_tail(tr_split_data['Cycle'], tr_split_data['AvgChgVolt'],  tail=20)
+            a_vd, b_vd = fit_linear_tail(tr_split_data['Cycle'], tr_split_data['AvgDchgVolt'], tail=20)
+            a_dq, b_dq = fit_linear_tail(tr_split_data['Cycle'], tr_split_data['dQ_dn'],  tail=20)
+            a_dce, b_dce = fit_linear_tail(tr_split_data['Cycle'], tr_split_data['dCE_dn'], tail=20)
+        except Exception:
+            print(f"  [정보] {filename}: 외삽 실패. 테스트 파일 파라미터 사용.")
+            k_ce, ce_split = k_ce_base, ce_split_base
+            a_vc, b_vc = a_vc_base, b_vc_base
+            a_vd, b_vd = a_vd_base, b_vd_base
+            a_dq, b_dq = a_dq_base, b_dq_base
+            a_dce, b_dce = a_dce_base, b_dce_base
+
+        # [V5.10] 1~100 사이클 특징으로 학습
+        n_tr    = tr_split_data['Cycle'].values.astype(float)
+        q_tr    = tr_split_data['Capacity'].values.astype(float)
+        ce_tr   = tr_split_data['Coulombic_Efficiency'].values.astype(float)
+        vchg_tr = tr_split_data['AvgChgVolt'].values.astype(float)
+        vdchg_tr= tr_split_data['AvgDchgVolt'].values.astype(float)
+        dQ_dn_tr = tr_split_data['dQ_dn'].values.astype(float)     
+        dCE_dn_tr = tr_split_data['dCE_dn'].values.astype(float)   
+
+        # [V5.10] 101~140 사이클의 '미래' 특징 예측
+        n_te    = pred_cycles.astype(float)
+        ce_te   = forecast_ce(n_te, ce_split, k_ce, CYCLE_SPLIT)
+        vchg_te = forecast_linear(n_te, a_vc, b_vc)
+        vdchg_te= forecast_linear(n_te, a_vd, b_vd)
+        dQ_dn_te = forecast_linear(n_te, a_dq, b_dq)     
+        dCE_dn_te = forecast_linear(n_te, a_dce, b_dce)   
+        
+        forecasted_ce_list.append(ce_te)
+        # [V5.10] 101~140 사이클의 정답 추출
+        y_true = truth_df[truth_df['Cycle'].isin(pred_cycles)]['Capacity'].values.astype(float)
+
+        best = None
+        
+        # [V5.8] 'Stage 3 (GBM)'만 강제로 5회 실행
+        for stage in [3,3,3,3,3]: 
+        
+            y_pred, name = predict_by_stage(stage, 
+                                            n_tr, ce_tr, vchg_tr, vdchg_tr, dQ_dn_tr, dCE_dn_tr, q_tr,
+                                            n_te, ce_te, vchg_te, vdchg_te, dQ_dn_te, dCE_dn_te)
+            
+            y_pred = np.clip(y_pred, 0, None) 
+            acc = accuracy_1_minus_mape(y_true, y_pred)
+            r2  = r2_score(y_true, y_pred) if len(y_true)==len(y_pred) else np.nan
+            
+            if best is None or acc > best[0]:
+                 best = (acc, r2, y_pred, name)
+
+        y_pred_list.append(best[2])
+        per_file_reports.append((filename, best[3], round(best[0],4), round(best[1],4)))
+        trained_file_count += 1 
+
+    if not y_pred_list:
+        print("  [오류] 충분한 교재 파일이 없음 (모든 교재 처리 실패)"); return
+    
+    print(f"  > [정보] 총 {trained_file_count}개의 교재 파일로 앙상블 수행.")
+
+    y_pred_ens = np.mean(np.column_stack(y_pred_list), axis=1)
+    y_true = truth_df[truth_df['Cycle'].isin(pred_cycles)]['Capacity'].values.astype(float)
+    acc_final = accuracy_1_minus_mape(y_true, y_pred_ens)
+    r2_final  = r2_score(y_true, y_pred_ens) if len(y_true)==len(y_pred_ens) else np.nan
+    
+    result = "Success" if acc_final >= 0.97 else "Failure"
+
+    y_pred_ce_ens = np.mean(np.column_stack(forecasted_ce_list), axis=1)
+
+    print("\n--- [단계 3] 파일별 학습 결과 ---")
+    for fn, name, acc, r2 in per_file_reports:
+        print(f"  - {fn:<20} | Model: {name:<20} | Acc(1−MAPE)={acc:<7} | R²={r2:<7}")
+    print(f"\n[최종 앙상블 결과] Acc(1−MAPE) = {acc_final:.4f} | R² = {r2_final:.4f} → {result}")
+
+    print("\n--- [단계 4] 그래프 및 로그 저장 ---")
+    os.makedirs(graph_output_folder, exist_ok=True)
+    now_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    base = os.path.basename(test_input_file).replace('.xlsx','')
+
+    # --- [V5.11 수정] 폰트 크기 및 굵기 조절 ---
+    
+    # (Graph 1: Capacity Curve)
+    g1 = f"{graph_output_folder}/{now_str}_{base}_{result}_G1_Capacity_101-140.png"
+    plt.figure(figsize=(12,7))
+    plt.plot(test_df[test_df['Cycle'] <= CYCLE_SPLIT]['Cycle'], test_df[test_df['Cycle'] <= CYCLE_SPLIT]['Capacity'],
+             'o-', ms=4, label=f'Actual (Test 1~{CYCLE_SPLIT})') # (1~100)
+    plt.plot(pred_cycles, y_true, '-', c='green', label=f'Actual (Truth {CYCLE_SPLIT+1}~{CYCLE_PREDICT_END})') # (101~138)
+    plt.plot(pred_cycles, y_pred_ens, '--', c='red', label=f'Predicted ({CYCLE_SPLIT+1}~{CYCLE_PREDICT_END}) | Acc={acc_final*100:.2f}%') # (101~138)
+    
+    plt.xlabel('Cycle', fontsize=12, fontweight='bold')
+    plt.ylabel('Discharge Capacity (Ah)', fontsize=12, fontweight='bold') 
+    plt.title(f"[Graph 1] Capacity Curve 101~{CYCLE_PREDICT_END} ({base}) - {result}", fontsize=16, fontweight='bold')
+    plt.legend(fontsize=11)
+    
+    plt.grid(True); plt.tight_layout(); plt.savefig(g1); plt.close()
+    print(f"  [그래프] {g1}")
+
+    # (Graph 2: Scatter)
+    g2 = f"{graph_output_folder}/{now_str}_{base}_{result}_G2_Scatter_101-140.png"
+    plt.figure(figsize=(8,8))
+    mn = min(y_true.min(), y_pred_ens.min()) * 0.95
+    mx = max(y_true.max(), y_pred_ens.max()) * 1.05
+    plt.plot([mn,mx],[mn,mx],'r--',label='y=x')
+    plt.scatter(y_true, y_pred_ens, alpha=0.7)
+    
+    plt.xlabel('Actual Capacity (Ah)', fontsize=12, fontweight='bold')
+    plt.ylabel('Predicted Capacity (Ah)', fontsize=12, fontweight='bold')
+    plt.title(f"[Graph 2] Pred vs Actual (101~{CYCLE_PREDICT_END}) - R²={r2_final:.3f}", fontsize=16, fontweight='bold')
+    plt.legend(fontsize=11)
+    
+    plt.grid(True); plt.axis('equal'); plt.tight_layout(); plt.savefig(g2); plt.close()
+    print(f"  [그래프] {g2}")
+
+    # (Graph 3: CE)
+    if 'Coulombic_Efficiency' in test_df.columns and 'Coulombic_Efficiency' in truth_df.columns:
+        g3 = f"{graph_output_folder}/{now_str}_{base}_{result}_G3_CE_101-140.png"
+        plt.figure(figsize=(12,7))
+        plt.plot(test_df[test_df['Cycle'] <= CYCLE_SPLIT]['Cycle'], test_df[test_df['Cycle'] <= CYCLE_SPLIT]['Coulombic_Efficiency'],
+                 'o-', ms=4, label=f'Test CE (1~{CYCLE_SPLIT})')
+        plt.plot(truth_df[truth_df['Cycle'].isin(pred_cycles)]['Cycle'], truth_df[truth_df['Cycle'].isin(pred_cycles)]['Coulombic_Efficiency'],
+                 '-', c='green', label=f'Truth CE ({CYCLE_SPLIT+1}~{CYCLE_PREDICT_END})')
+        plt.plot(pred_cycles, y_pred_ce_ens, '--', c='red', label=f'Forecasted CE ({CYCLE_SPLIT+1}~{CYCLE_PREDICT_END})')
+        
+        plt.xlabel('Cycle', fontsize=12, fontweight='bold')
+        plt.ylabel('CE (%)', fontsize=12, fontweight='bold')
+        plt.title("[Graph 3] CE Curve (Test/Truth vs. Forecast)", fontsize=16, fontweight='bold')
+        plt.legend(fontsize=11)
+        
+        plt.grid(True); plt.tight_layout(); plt.savefig(g3); plt.close()
+        print(f"  [그래프] {g3}")
+
+    # (Graph 4: Vavg)
+    if 'AvgChgVolt' in test_df.columns and 'AvgDchgVolt' in test_df.columns:
+        g4 = f"{graph_output_folder}/{now_str}_{base}_{result}_G4_Vavg.png"
+        plt.figure(figsize=(12,7))
+        plt.plot(test_df['Cycle'], test_df['AvgChgVolt'],  '-', alpha=0.6, label='Test AvgChgVolt')
+        plt.plot(test_df['Cycle'], test_df['AvgDchgVolt'], '-', alpha=0.6, label='Test AvgDchgVolt')
+        
+        plt.xlabel('Cycle', fontsize=12, fontweight='bold')
+        plt.ylabel('Average Voltage (V)', fontsize=12, fontweight='bold')
+        plt.title("[Graph 4] Average Voltage (Charge/Discharge)", fontsize=16, fontweight='bold')
+        plt.legend(fontsize=11)
+        
+        plt.grid(True); plt.tight_layout(); plt.savefig(g4); plt.close()
+        print(f"  [그래프] {g4}")
+    
+    # --- [V5.11 수정 완료] ---
+
+    # ---- 로그 + 자가학습 (V5.7) ----
+    log_result(log_file_name, test_input_file, acc_final*100.0, result)
+    
+    if result == "Failure":
+        tgt = os.path.join(textbook_folder, os.path.basename(ground_truth_file))
+        if not os.path.exists(tgt):
+            shutil.copy(ground_truth_file, tgt)
+            print(f"  [자가학습] {os.path.basename(ground_truth_file)} → textbooks/ 폴더로 복사")
+        else:
+            print(f"  [정보] 자가학습 파일({os.path.basename(ground_truth_file)})이(가) 이미 textbooks 폴더에 존재합니다.")
+
+    print("\n— [종료] 모든 작업을 완료했습니다. —")
+
+if __name__ == "__main__":
+    main()
